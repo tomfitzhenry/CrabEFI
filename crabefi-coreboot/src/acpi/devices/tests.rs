@@ -7,7 +7,7 @@ use acpi::{
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec};
 use core::str::FromStr;
 
-fn interpreter() -> Interpreter<CrabEfiHandler> {
+fn interpreter() -> (Interpreter<CrabEfiHandler>, CrabEfiHandler) {
     let handler = CrabEfiHandler::default();
     let memory = Box::leak(Box::new([0u64; 512]));
     let gas = GenericAddress {
@@ -36,28 +36,31 @@ fn interpreter() -> Interpreter<CrabEfiHandler> {
             pm1b: None,
         },
     });
-    let interpreter = Interpreter::new(handler, 2, registers, None);
+    let interpreter = Interpreter::new(handler.clone(), 2, registers, None);
     // The checked-in AML is generated from the adjacent, reviewable ASL.
     interpreter
         .load_table(&include_bytes!("../../../tests/fixtures/peripherals.aml")[36..])
         .unwrap();
-    interpreter
+    (interpreter, handler)
 }
 
 fn name(path: &str) -> AmlName {
     AmlName::from_str(path).unwrap()
 }
 
-fn touchpad(interpreter: &Interpreter<CrabEfiHandler>) -> Option<peripherals::Connection> {
+fn touchpad(
+    interpreter: &Interpreter<CrabEfiHandler>,
+    handler: &CrabEfiHandler,
+) -> Option<peripherals::Connection> {
     let path = name("\\_SB.I2C2.TPAD");
     let ids = peripherals::ids(interpreter, &path);
-    peripherals::connection(interpreter, &path, ids)
+    peripherals::connection(interpreter, handler, &path, ids)
 }
 
 #[test]
 fn resolves_relative_sources_and_distinguishes_identically_named_controllers() {
-    let interpreter = interpreter();
-    let device = touchpad(&interpreter).unwrap();
+    let (interpreter, handler) = interpreter();
+    let device = touchpad(&interpreter, &handler).unwrap();
     assert_eq!(device.ids, vec!["ELAN0000".to_string()]);
     assert_eq!(device.bus.path, name("\\_SB.I2C2"));
     assert_eq!((device.bus.base, device.bus.size), (0xfedc4000, 0x1000));
@@ -74,15 +77,15 @@ fn resolves_relative_sources_and_distinguishes_identically_named_controllers() {
     );
     // A resource source naming no controller is not described.
     let path = name("\\_SB.I2C2.MISS");
-    assert!(peripherals::connection(&interpreter, &path, Vec::new()).is_none());
+    assert!(peripherals::connection(&interpreter, &handler, &path, Vec::new()).is_none());
 }
 
 #[test]
 fn edge_triggered_interrupts_are_described() {
-    let interpreter = interpreter();
+    let (interpreter, handler) = interpreter();
     let path = name("\\_SB.I2C2.GSC0");
     let ids = peripherals::ids(&interpreter, &path);
-    let device = peripherals::connection(&interpreter, &path, ids).unwrap();
+    let device = peripherals::connection(&interpreter, &handler, &path, ids).unwrap();
     assert_eq!(device.ids, vec!["GOOG0005".to_string()]);
     assert_eq!(device.address, 0x50);
     assert_eq!(
@@ -97,10 +100,10 @@ fn edge_triggered_interrupts_are_described() {
 
 #[test]
 fn hid_devices_carry_their_descriptor_register_from_dsm() {
-    let interpreter = interpreter();
+    let (interpreter, handler) = interpreter();
     let path = name("\\_SB.I2C2.HIDT");
     let ids = peripherals::ids(&interpreter, &path);
-    let device = peripherals::connection(&interpreter, &path, ids).unwrap();
+    let device = peripherals::connection(&interpreter, &handler, &path, ids).unwrap();
     assert_eq!(
         device.ids,
         vec!["SYNA0001".to_string(), "PNP0C50".to_string()]
@@ -108,7 +111,9 @@ fn hid_devices_carry_their_descriptor_register_from_dsm() {
     assert_eq!(device.hid_descriptor_register, Some(0x20));
     // Other devices have no HID descriptor.
     assert_eq!(
-        touchpad(&interpreter).unwrap().hid_descriptor_register,
+        touchpad(&interpreter, &handler)
+            .unwrap()
+            .hid_descriptor_register,
         None
     );
 }
@@ -116,31 +121,38 @@ fn hid_devices_carry_their_descriptor_register_from_dsm() {
 #[test]
 fn absent_disabled_or_powered_down_devices_are_not_described() {
     for method in ["\\DSTP", "\\DSBS", "\\DSGP", "\\SLPB", "\\POFF"] {
-        let interpreter = interpreter();
+        let (interpreter, handler) = interpreter();
         interpreter.evaluate(name(method), vec![]).unwrap();
-        assert!(touchpad(&interpreter).is_none(), "{method}");
+        assert!(touchpad(&interpreter, &handler).is_none(), "{method}");
     }
 }
 
 #[cfg(feature = "ui")]
 #[test]
 fn a_full_mmio_device_list_does_not_stop_peripheral_discovery() {
-    let interpreter = interpreter();
+    let (interpreter, handler) = interpreter();
     let mut info = PlatformInfo::new();
     for _ in 0..crabefi::fdt::MAX_DSDT_DEVICES {
         assert!(info.dsdt_devices.push(DsdtDevice::empty()).is_ok());
     }
     let mut connections = Vec::new();
-    discover_namespace_devices(&interpreter, &mut info, &mut connections, &mut Vec::new());
-    assert!(connections.contains(&touchpad(&interpreter).unwrap()));
+    discover_namespace_devices(
+        &interpreter,
+        &handler,
+        &mut info,
+        &mut connections,
+        &mut Vec::new(),
+    );
+    assert!(connections.contains(&touchpad(&interpreter, &handler).unwrap()));
 }
 
 #[test]
 fn supported_mmio_devices_are_described() {
-    let interpreter = interpreter();
+    let (interpreter, handler) = interpreter();
     let mut mmio = Vec::new();
     discover_namespace_devices(
         &interpreter,
+        &handler,
         &mut PlatformInfo::new(),
         &mut Vec::new(),
         &mut mmio,
@@ -155,11 +167,12 @@ fn supported_mmio_devices_are_described() {
 #[test]
 fn absent_or_powered_down_mmio_devices_are_not_described() {
     for method in ["\\DSTP", "\\SLPB", "\\POFF"] {
-        let interpreter = interpreter();
+        let (interpreter, handler) = interpreter();
         interpreter.evaluate(name(method), vec![]).unwrap();
         let mut mmio = Vec::new();
         discover_namespace_devices(
             &interpreter,
+            &handler,
             &mut PlatformInfo::new(),
             &mut Vec::new(),
             &mut mmio,

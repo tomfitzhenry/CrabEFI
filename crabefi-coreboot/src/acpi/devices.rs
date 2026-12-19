@@ -312,9 +312,13 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
     if aml_tables_may_contain_supported_device(&tables, &handler, need_tis_tpm) {
         match acpi::platform::AcpiPlatform::new(tables, handler) {
             Ok(platform) => match acpi::aml::Interpreter::new_from_platform(&platform) {
-                Ok(interpreter) => {
-                    discover_namespace_devices(&interpreter, &mut info, &mut connections, &mut mmio)
-                }
+                Ok(interpreter) => discover_namespace_devices(
+                    &interpreter,
+                    &platform.handler,
+                    &mut info,
+                    &mut connections,
+                    &mut mmio,
+                ),
                 Err(e) => log::warn!("ACPI: AML interpreter init failed: {:?}", e),
             },
             Err(e) => log::warn!("ACPI: platform init failed: {:?}", e),
@@ -557,6 +561,7 @@ fn collect_hid_device_paths(
 /// supports.
 fn discover_namespace_devices(
     interpreter: &acpi::aml::Interpreter<CrabEfiHandler>,
+    handler: &CrabEfiHandler,
     info: &mut PlatformInfo,
     connections: &mut Vec<peripherals::Connection>,
     mmio: &mut Vec<Peripheral>,
@@ -587,7 +592,7 @@ fn discover_namespace_devices(
 
         if is_i2c {
             // `peripherals::connection` checks `_STA`, `_PSC`, `_PR0`, and `_CRS`.
-            connections.extend(peripherals::connection(interpreter, &path, ids));
+            connections.extend(peripherals::connection(interpreter, handler, &path, ids));
             continue;
         }
 

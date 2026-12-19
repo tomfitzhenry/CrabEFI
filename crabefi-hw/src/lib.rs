@@ -6,6 +6,7 @@
 
 pub mod amd_gpio;
 pub mod designware;
+pub mod intel_lpss;
 
 #[cfg(test)]
 extern crate std;

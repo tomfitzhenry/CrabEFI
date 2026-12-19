@@ -4,12 +4,15 @@
 //! namespace path, never by four-character basename. Controllers are taken
 //! over as coreboot left them: no clocks, pads or power are changed.
 use super::{CrabEfiHandler, connections};
-use acpi::aml::{
-    Interpreter,
-    namespace::AmlName,
-    object::{Object, WrappedObject},
-    resource::{
-        AddressSpaceResourceType, MemoryRangeDescriptor, Resource, resource_descriptor_list,
+use acpi::{
+    Handler, PciAddress,
+    aml::{
+        Interpreter,
+        namespace::AmlName,
+        object::{Object, WrappedObject},
+        resource::{
+            AddressSpaceResourceType, MemoryRangeDescriptor, Resource, resource_descriptor_list,
+        },
     },
 };
 use alloc::{boxed::Box, rc::Rc, string::String, vec, vec::Vec};
@@ -58,6 +61,21 @@ type OpenInterrupt = unsafe fn(base: u64, size: u64, line: &Line) -> Option<Inte
 const I2C_CONTROLLERS: &[(&str, AttachI2c)] = &[("AMDI0010", designware)];
 const GPIO_CONTROLLERS: &[(&str, OpenInterrupt)] = &[("AMD0030", amd_gpio)];
 
+/// Internal driver tag for PCI-enumerated Intel LPSS DesignWare I2C
+/// controllers (which carry `_ADR` and lack `_HID`/`_CRS`).
+const INTEL_LPSS_I2C: &str = "PCI:8086:LPSS_I2C";
+const PCI_VENDOR_ID_INTEL: u16 = 0x8086;
+const PCI_COMMAND_MEMORY: u16 = 1 << 1;
+
+/// Intel Alder Lake-P LPSS I2C PCI Device IDs
+/// (coreboot `src/include/device/pci_ids.h`, Linux `drivers/mfd/intel-lpss-pci.c`).
+fn is_intel_lpss_i2c_device(device_id: u16) -> bool {
+    matches!(
+        device_id,
+        0x51c5..=0x51c6 | 0x51d8..=0x51d9 | 0x51e8..=0x51eb
+    )
+}
+
 unsafe fn designware(base: u64, size: u64, speed_hz: u32) -> Option<I2cBus> {
     let (base, size) = (usize::try_from(base).ok()?, usize::try_from(size).ok()?);
     // SAFETY: the caller's identity-mapped, exclusively owned controller.
@@ -67,6 +85,23 @@ unsafe fn designware(base: u64, size: u64, speed_hz: u32) -> Option<I2cBus> {
         Ok(bus) => Some(I2cBus::new(bus)),
         Err(error) => {
             log::warn!("ACPI: DesignWare I2C at {:#x} unusable: {:?}", base, error);
+            None
+        }
+    }
+}
+
+unsafe fn intel_lpss_designware(base: u64, size: u64, speed_hz: u32) -> Option<I2cBus> {
+    let (base, size) = (usize::try_from(base).ok()?, usize::try_from(size).ok()?);
+    // SAFETY: the caller's identity-mapped, exclusively owned LPSS controller.
+    match unsafe { crabefi_hw::intel_lpss::attach_i2c(base, size, speed_hz, crabefi::time::Delay) }
+    {
+        Ok(bus) => Some(I2cBus::new(bus)),
+        Err(error) => {
+            log::warn!(
+                "ACPI: Intel LPSS DesignWare I2C at {:#x} unusable: {:?}",
+                base,
+                error
+            );
             None
         }
     }
@@ -240,9 +275,111 @@ fn controller(
     })
 }
 
+/// Resolve a PCI-enumerated Intel LPSS I2C controller without touching MMIO.
+fn pci_i2c_controller(
+    interpreter: &Interpreter<CrabEfiHandler>,
+    handler: &CrabEfiHandler,
+    path: AmlName,
+) -> Option<Controller> {
+    if !present(interpreter, &path) || !powered(interpreter, &path) {
+        return None;
+    }
+    let adr = match &*evaluate(interpreter, &path, "_ADR").ok()?? {
+        Object::Integer(adr) => u32::try_from(*adr).ok()?,
+        _ => return None,
+    };
+    let dev = adr >> 16;
+    let func = adr & 0xffff;
+    if dev >= 32 || func >= 8 {
+        return None;
+    }
+    let mut cursor = path.parent().ok()?;
+    let (seg, bus) = loop {
+        let ancestor_ids = ids(interpreter, &cursor);
+        if ancestor_ids
+            .iter()
+            .any(|id| matches!(id.as_str(), "PNP0A08" | "PNP0A03"))
+        {
+            if !present(interpreter, &cursor) {
+                return None;
+            }
+            let seg = match evaluate(interpreter, &cursor, "_SEG").ok()? {
+                None => 0,
+                Some(value) => match &*value {
+                    Object::Integer(seg) => u16::try_from(*seg).ok()?,
+                    _ => return None,
+                },
+            };
+            let bus = match evaluate(interpreter, &cursor, "_BBN").ok()? {
+                None => 0,
+                Some(value) => match &*value {
+                    Object::Integer(bbn) => u8::try_from(*bbn).ok()?,
+                    _ => return None,
+                },
+            };
+            break (seg, bus);
+        }
+        // Reject intermediate PCI-to-PCI bridges (any ancestor with `_ADR`)
+        // so a secondary bus is never misattributed to the root bridge's `_BBN`.
+        if !matches!(evaluate(interpreter, &cursor, "_ADR"), Ok(None)) {
+            return None;
+        }
+        cursor = cursor.parent().ok()?;
+    };
+    let address = PciAddress::new(seg, bus, dev as u8, func as u8);
+    let vendor_id = handler.read_pci_u16(address, 0x00);
+    let device_id = handler.read_pci_u16(address, 0x02);
+    if vendor_id != PCI_VENDOR_ID_INTEL || !is_intel_lpss_i2c_device(device_id) {
+        return None;
+    }
+    let command = handler.read_pci_u16(address, 0x04);
+    if command == u16::MAX || command & PCI_COMMAND_MEMORY == 0 {
+        return None;
+    }
+    // Intel LPSS PME_CTRL_STATUS (0x84): bits [1:0] are PowerState (0 = D0).
+    let pme_ctrl_status = handler.read_pci_u32(address, 0x84);
+    if pme_ctrl_status & 0x3 != 0 {
+        return None;
+    }
+    let bar0_lo = handler.read_pci_u32(address, 0x10);
+    let bar0_hi = handler.read_pci_u32(address, 0x14);
+    // Intel LPSS BAR0 is a 64-bit memory BAR (bit 0 = 0 memory, bits [2:1] = 0b10 64-bit).
+    if bar0_lo & 0x7 != 0x4 {
+        return None;
+    }
+    let base = (u64::from(bar0_hi) << 32) | u64::from(bar0_lo & 0xffff_fff0);
+    let size = u64::try_from(crabefi_hw::intel_lpss::LPSS_BAR_SIZE).ok()?;
+    if base == 0 || base & (size - 1) != 0 || base.checked_add(size).is_none() {
+        return None;
+    }
+    Some(Controller {
+        path,
+        hid: String::from(INTEL_LPSS_I2C),
+        base,
+        size,
+    })
+}
+
+fn i2c_controller(
+    interpreter: &Interpreter<CrabEfiHandler>,
+    handler: &CrabEfiHandler,
+    path: AmlName,
+) -> Option<Controller> {
+    match evaluate(interpreter, &path, "_HID") {
+        Ok(Some(_)) => controller(
+            interpreter,
+            path,
+            I2C_CONTROLLERS.iter().map(|(hid, _)| *hid),
+        ),
+        Ok(None) => pci_i2c_controller(interpreter, handler, path),
+        Err(_) => None,
+    }
+}
+
 /// Resolve an I2C device's connections without touching hardware.
 pub(super) fn connection(
     interpreter: &Interpreter<CrabEfiHandler>,
+    handler: &CrabEfiHandler,
     path: &AmlName,
     ids: Vec<String>,
 ) -> Option<Connection> {
@@ -262,11 +399,7 @@ pub(super) fn connection(
     };
     let i2c = resources.i2c?;
     let bus_path = resolve(interpreter, path, &AmlName::from_str(i2c.source).ok()?)?;
-    let Some(bus) = controller(
-        interpreter,
-        bus_path.clone(),
-        I2C_CONTROLLERS.iter().map(|(hid, _)| *hid),
-    ) else {
+    let Some(bus) = i2c_controller(interpreter, handler, bus_path.clone()) else {
         log::info!("ACPI: {}: unsupported I2C controller {}", path, bus_path);
         return None;
     };
@@ -394,7 +527,11 @@ pub(super) unsafe fn adopt(connections: Vec<Connection>) -> Vec<Peripheral> {
             };
             let bus = &connection.bus;
             let shared = shared_bus(&mut buses, &bus.path, connection.speed_hz, || {
-                let attach = I2C_CONTROLLERS.iter().find(|(hid, _)| *hid == bus.hid)?.1;
+                let attach = if bus.hid == INTEL_LPSS_I2C {
+                    intel_lpss_designware
+                } else {
+                    I2C_CONTROLLERS.iter().find(|(hid, _)| *hid == bus.hid)?.1
+                };
                 // SAFETY: the caller's controller contract; adopted once on success.
                 unsafe { attach(bus.base, bus.size, connection.speed_hz) }
             })?;
