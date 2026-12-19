@@ -43,6 +43,43 @@ DefinitionBlock ("", "DSDT", 2, "CRABEF", "PERIPHS", 1)
                 Name (_UID, One)
                 Name (_CRS, ResourceTemplate () { Memory32Fixed (ReadWrite, 0xDEADC000, 0x1000) })
             }
+            Device (I2C1)
+            {
+                Name (_ADR, 0x00150001)
+                Device (TPMI)
+                {
+                    Name (_HID, "GOOG0005")
+                    Name (_CRS, ResourceTemplate () {
+                        I2cSerialBusV2 (0x50, ControllerInitiated, 400000, AddressingMode7Bit,
+                            "\\_SB.PCI0.I2C1", 0, ResourceConsumer, , Exclusive, )
+                        Interrupt (ResourceConsumer, Edge, ActiveLow, Exclusive, , , ) { 0x4D }
+                    })
+                }
+                Device (AUX0)
+                {
+                    Name (_HID, "ELAN0000")
+                    Name (_CRS, ResourceTemplate () {
+                        I2cSerialBusV2 (0x15, ControllerInitiated, 400000, AddressingMode7Bit,
+                            "\\_SB.PCI0.I2C1", 0, ResourceConsumer, , Exclusive, )
+                    })
+                }
+            }
+            Device (RP01)
+            {
+                Name (_ADR, 0x001C0000)
+                Device (I2CX)
+                {
+                    Name (_ADR, Zero)
+                    Device (BAD0)
+                    {
+                        Name (_HID, "GOOG0005")
+                        Name (_CRS, ResourceTemplate () {
+                            I2cSerialBusV2 (0x51, ControllerInitiated, 400000, AddressingMode7Bit,
+                                "\\_SB.PCI0.RP01.I2CX", 0, ResourceConsumer, , Exclusive, )
+                        })
+                    }
+                }
+            }
         }
         Device (I2C2)
         {
