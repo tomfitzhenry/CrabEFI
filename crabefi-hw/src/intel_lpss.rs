@@ -3,8 +3,9 @@
 //!
 //! Intel LPSS exposes a 4 KiB BAR0 with the DesignWare register block at
 //! `0x000..0x200` and LPSS private registers at `0x200..0x300`. Before touching
-//! DesignWare registers, `LPSS_RESET_CTL_REG` (`BAR0 + 0x204`) must have both
-//! functional and DMA reset bits (`[1:0] == 0x3`) released by firmware.
+//! DesignWare registers, `LPSS_RESET_CTL_REG` (`BAR0 + 0x204`) must have its
+//! 2-bit host controller functional reset (`[1:0] == 0x3`, `LPSS_CNT_RST_RELEASE`;
+//! DMA reset is bit 2) released by firmware and must not read as `0xFFFF_FFFF`.
 
 use embedded_hal::delay::DelayNs;
 use tock_registers::{
@@ -18,7 +19,7 @@ pub const LPSS_BAR_SIZE: usize = 0x1000;
 
 register_bitfields![u32,
     Resets [
-        /// Functional and DMA reset release (`0b11` = out of reset).
+        /// 2-bit host controller functional reset (`0b11` = out of reset).
         FUNC_RESET OFFSET(0) NUMBITS(2) [
             OutOfReset = 0b11
         ]
@@ -54,7 +55,8 @@ pub unsafe fn attach_i2c<D: DelayNs>(
     }
     // SAFETY: validated 4-byte-aligned >= 4 KiB LPSS BAR0, plus the caller's hardware contract.
     let priv_regs = unsafe { &*(base as *const PrivRegs) };
-    if !priv_regs.resets.matches_all(Resets::FUNC_RESET::OutOfReset) {
+    let resets = priv_regs.resets.extract();
+    if resets.get() == u32::MAX || !resets.matches_all(Resets::FUNC_RESET::OutOfReset) {
         return Err(Error::NotConfigured);
     }
     // SAFETY: LPSS reset is released; caller guarantees MMIO mapping and exclusivity.
@@ -95,7 +97,7 @@ mod tests {
 
     #[test]
     fn attach_i2c_rejects_held_in_reset_states_before_designware() {
-        for reset_ctl in [0x0u32, 0x1, 0x2] {
+        for reset_ctl in [0x0u32, 0x1, 0x2, u32::MAX] {
             let mut regs = [0u32; 1024];
             regs[0x204 / 4] = reset_ctl;
             let base = regs.as_mut_ptr() as usize;
