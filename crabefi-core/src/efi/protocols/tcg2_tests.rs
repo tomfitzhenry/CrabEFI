@@ -130,3 +130,24 @@ fn a_digest_missing_for_an_active_bank_never_extends_the_tpm() {
     assert_eq!(extends.load(Ordering::Relaxed), 1);
     *guard = None;
 }
+
+#[test]
+fn hardware_log_selection_accepts_subset_of_active_tpm_banks() {
+    let prior = prior_log();
+    let (count, algs, existing) = hardware_log_selection(
+        Some(&prior),
+        &[TPM_ALG_SHA1, TPM_ALG_SHA256, TPM_ALG_SHA384, TPM_ALG_SHA512],
+    )
+    .expect("SHA-256 prior log should be accepted when TPM has extra active banks");
+    assert_eq!(&algs[..count], &[TPM_ALG_SHA256]);
+    assert!(existing.is_some());
+}
+
+#[test]
+fn hardware_log_selection_rejects_inactive_prior_bank() {
+    let prior = prior_log();
+    assert!(matches!(
+        hardware_log_selection(Some(&prior), &[TPM_ALG_SHA1]),
+        Err(TcgError::UnsupportedAlgorithm)
+    ));
+}

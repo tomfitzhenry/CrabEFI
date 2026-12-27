@@ -369,17 +369,24 @@ fn hardware_log_selection<'a>(
     let selected = supported_algorithm_array(&existing_algorithms);
     let active = &tpm_supported.1[..tpm_supported.0];
     let selected_slice = &selected.1[..selected.0];
-    if selected.0 != tpm_supported.0
+    if selected.0 == 0
         || !selected_slice
             .iter()
             .all(|algorithm| active.contains(algorithm))
     {
         log::error!(
-            "Existing TCG2 log algorithms {:?} do not match active TPM banks {:?}",
+            "Existing TCG2 log algorithms {:?} are not a subset of active TPM banks {:?}",
             existing_algorithms,
             tpm_algorithms
         );
         return Err(TcgError::UnsupportedAlgorithm);
+    }
+    if selected.0 < tpm_supported.0 {
+        log::info!(
+            "Existing TCG2 log algorithms {:?} are a subset of active TPM banks {:?}; continuing with existing log banks",
+            existing_algorithms,
+            tpm_algorithms
+        );
     }
 
     Ok((selected.0, selected.1, Some(existing)))
