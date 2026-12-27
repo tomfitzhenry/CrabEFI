@@ -37,6 +37,7 @@ pub(super) struct Connection {
     pub address: u8,
     pub speed_hz: u32,
     pub gpio: Option<(Controller, Line)>,
+    pub gsi: Option<connections::GsiInterrupt>,
     pub hid_descriptor_register: Option<u16>,
 }
 
@@ -57,6 +58,66 @@ type OpenInterrupt = unsafe fn(base: u64, size: u64, line: &Line) -> Option<Inte
 
 const I2C_CONTROLLERS: &[(&str, AttachI2c)] = &[("AMDI0010", designware)];
 const GPIO_CONTROLLERS: &[(&str, OpenInterrupt)] = &[("AMD0030", amd_gpio)];
+
+/// Intel PCH GPIO controller ACPI HIDs whose community MMIO windows map
+/// direct-IRQ GSIs via `PADBAR` + `PAD_CFG1.INTSEL`.
+const INTEL_GPIO_HIDS: &[&str] = &[
+    "INTC1055", // Alder Lake-P
+    "INTC1056", // Alder Lake-S
+    "INTC1085", // Alder Lake-N
+    "INT34BB",  // Cannon Lake / Comet Lake
+    "INT34C5",  // Tiger Lake-LP
+    "INT34C6",  // Tiger Lake-H
+];
+
+/// Extract all valid MMIO community `(base, size)` spans from an Intel PCH GPIO
+/// ACPI device (`INTC1055`, etc.).
+pub(super) fn intel_gpio_communities(
+    interpreter: &Interpreter<CrabEfiHandler>,
+    path: &AmlName,
+    device_ids: &[String],
+) -> Vec<(u64, u64)> {
+    if !device_ids
+        .iter()
+        .any(|id| INTEL_GPIO_HIDS.contains(&id.as_str()))
+    {
+        return Vec::new();
+    }
+    if !present(interpreter, path) {
+        return Vec::new();
+    }
+    let Ok(Some(crs)) = evaluate(interpreter, path, "_CRS") else {
+        return Vec::new();
+    };
+    let Object::Buffer(bytes) = &*crs else {
+        return Vec::new();
+    };
+    if connections::records(bytes).is_err() {
+        return Vec::new();
+    }
+    let Ok(list) = resource_descriptor_list(crs) else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter_map(|resource| match resource {
+            Resource::MemoryRange(MemoryRangeDescriptor::FixedLocation {
+                is_writable: true,
+                base_address,
+                range_length,
+            }) => Some((u64::from(base_address), u64::from(range_length))),
+            Resource::AddressSpace(memory)
+                if memory.resource_type == AddressSpaceResourceType::MemoryRange
+                    && memory.is_minimum_address_fixed
+                    && memory.is_maximum_address_fixed
+                    && memory.translation_offset == 0 =>
+            {
+                Some((memory.address_range.0, memory.length))
+            }
+            _ => None,
+        })
+        .filter(|&(base, size)| base != 0 && base & 3 == 0 && base.checked_add(size).is_some())
+        .collect()
+}
 
 unsafe fn designware(base: u64, size: u64, speed_hz: u32) -> Option<I2cBus> {
     let (base, size) = (usize::try_from(base).ok()?, usize::try_from(size).ok()?);
@@ -312,6 +373,7 @@ pub(super) fn connection(
         address: i2c.address,
         speed_hz: i2c.speed_hz,
         gpio,
+        gsi: resources.gsi,
         hid_descriptor_register,
     })
 }
@@ -380,17 +442,58 @@ fn shared_bus<T>(
 /// # Safety
 /// Controller MMIO is identity mapped and owned by no other CrabEFI driver.
 pub(super) unsafe fn adopt(connections: Vec<Connection>) -> Vec<Peripheral> {
+    // SAFETY: forwarded to `adopt_with_intel_gpio`.
+    unsafe { adopt_with_intel_gpio(connections, &[]) }
+}
+
+/// Take over the controllers of resolved connections, resolving direct-IRQ GSIs
+/// through Intel PCH GPIO community MMIO windows when no `GpioInt` is present.
+///
+/// # Safety
+/// Controller and GPIO community MMIO regions are identity mapped and owned by
+/// no other CrabEFI driver.
+pub(super) unsafe fn adopt_with_intel_gpio(
+    connections: Vec<Connection>,
+    intel_gpio_communities: &[(u64, u64)],
+) -> Vec<Peripheral> {
+    let intel_communities: Vec<(usize, usize)> = intel_gpio_communities
+        .iter()
+        .filter_map(|&(base, size)| Some((usize::try_from(base).ok()?, usize::try_from(size).ok()?)))
+        .collect();
     let mut buses = Vec::new();
     connections
         .into_iter()
         .filter_map(|connection| {
-            let interrupt = match &connection.gpio {
-                None => None,
-                Some((gpio, line)) => {
+            let interrupt = match (&connection.gpio, connection.gsi) {
+                (Some((gpio, line)), _) => {
                     let open = GPIO_CONTROLLERS.iter().find(|(hid, _)| *hid == gpio.hid)?.1;
                     // SAFETY: the caller's controller contract.
                     Some(unsafe { open(gpio.base, gpio.size, line) }?)
                 }
+                (None, Some(gsi)) if !gsi.edge && !intel_communities.is_empty() => {
+                    // SAFETY: the caller's Intel PCH GPIO community MMIO contract.
+                    let pin = unsafe {
+                        crabefi_hw::intel_gpio::IntelGpioPin::find_by_gsi(
+                            &intel_communities,
+                            gsi.gsi,
+                        )
+                    };
+                    if let Some(pin) = pin {
+                        log::info!(
+                            "ACPI: resolved GSI {} (active_low={}) via Intel PCH GPIO",
+                            gsi.gsi,
+                            gsi.active_low
+                        );
+                        Some(Interrupt::Level {
+                            line: InputLine::new(pin),
+                            active_low: gsi.active_low,
+                        })
+                    } else {
+                        log::debug!("ACPI: GSI {} not found in Intel PCH GPIO communities", gsi.gsi);
+                        None
+                    }
+                }
+                _ => None,
             };
             let bus = &connection.bus;
             let shared = shared_bus(&mut buses, &bus.path, connection.speed_hz, || {

@@ -131,7 +131,13 @@ fn a_full_mmio_device_list_does_not_stop_peripheral_discovery() {
         assert!(info.dsdt_devices.push(DsdtDevice::empty()).is_ok());
     }
     let mut connections = Vec::new();
-    discover_namespace_devices(&interpreter, &mut info, &mut connections, &mut Vec::new());
+    discover_namespace_devices(
+        &interpreter,
+        &mut info,
+        &mut connections,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
     assert!(connections.contains(&touchpad(&interpreter).unwrap()));
 }
 
@@ -142,6 +148,7 @@ fn supported_mmio_devices_are_described() {
     discover_namespace_devices(
         &interpreter,
         &mut PlatformInfo::new(),
+        &mut Vec::new(),
         &mut Vec::new(),
         &mut mmio,
     );
@@ -162,11 +169,14 @@ fn absent_or_powered_down_mmio_devices_are_not_described() {
             &interpreter,
             &mut PlatformInfo::new(),
             &mut Vec::new(),
+            &mut Vec::new(),
             &mut mmio,
         );
         assert!(mmio.is_empty(), "{method}");
     }
 }
+
+
 
 #[test]
 fn mcfg_oem_ids_select_dword_reads_only_on_the_altra() {

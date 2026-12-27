@@ -304,6 +304,8 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
         ecam: EcamAccess::new(info.ecam_regions()).map(Rc::new),
     };
 
+    let mut intel_gpio = Vec::new();
+
     // 3. Only build the full AML interpreter when a DSDT or SSDT mentions at
     // least one device ID CrabEFI has a driver for (or a TIS TPM when the TPM2
     // table does not already describe a CRB TPM).
@@ -313,7 +315,8 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
         match acpi::platform::AcpiPlatform::new(tables, handler) {
             Ok(platform) => match acpi::aml::Interpreter::new_from_platform(&platform) {
                 Ok(interpreter) => {
-                    discover_namespace_devices(&interpreter, &mut info, &mut connections, &mut mmio)
+                    discover_namespace_devices(&interpreter, &mut info, &mut connections,
+                        &mut intel_gpio, &mut mmio)
                 }
                 Err(e) => log::warn!("ACPI: AML interpreter init failed: {:?}", e),
             },
@@ -368,7 +371,7 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
     }
 
     // SAFETY: the caller's controller contract.
-    let mut peripherals = unsafe { peripherals::adopt(connections) };
+    let mut peripherals = unsafe { peripherals::adopt_with_intel_gpio(connections, &intel_gpio) };
     peripherals.append(&mut mmio);
     Discovery { info, peripherals }
 }
@@ -559,6 +562,7 @@ fn discover_namespace_devices(
     interpreter: &acpi::aml::Interpreter<CrabEfiHandler>,
     info: &mut PlatformInfo,
     connections: &mut Vec<peripherals::Connection>,
+    intel_gpio: &mut Vec<(u64, u64)>,
     mmio: &mut Vec<Peripheral>,
 ) {
     use acpi::aml::namespace::AmlName;
@@ -577,6 +581,8 @@ fn discover_namespace_devices(
         if ids.is_empty() {
             continue;
         }
+
+        intel_gpio.extend(peripherals::intel_gpio_communities(interpreter, &path, &ids));
 
         let is_i2c = crabefi::peripheral::i2c_supported(ids.iter().map(String::as_str));
         let is_mmio = crabefi::peripheral::mmio_supported(ids.iter().map(String::as_str));

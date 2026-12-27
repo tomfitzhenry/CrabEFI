@@ -19,10 +19,26 @@ pub(super) struct Interrupt<'a> {
     /// Edge- rather than level-triggered.
     pub edge: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GsiInterrupt {
+    pub gsi: u32,
+    pub active_low: bool,
+    /// Edge- rather than level-triggered.
+    pub edge: bool,
+}
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Connections<'a> {
     pub i2c: Option<I2c<'a>>,
     pub interrupt: Option<Interrupt<'a>>,
+    pub gsi: Option<GsiInterrupt>,
+}
+#[repr(C)]
+#[derive(FromBytes, KnownLayout, Immutable)]
+struct ExtendedInterrupt {
+    header: Large,
+    flags: u8,
+    count: u8,
+    gsi: U32,
 }
 #[repr(C)]
 #[derive(FromBytes, KnownLayout, Immutable)]
@@ -179,8 +195,69 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Connections<'_>, &'static str> {
                     return Err("multiple GPIO interrupts");
                 }
             }
+            0x89 => {
+                let (ext, _) = ExtendedInterrupt::ref_from_prefix(record)
+                    .map_err(|_| "short extended interrupt")?;
+                // Bit 0: 1 = resource consumer, 0 = producer.
+                if ext.flags & 1 == 0 || ext.count == 0 {
+                    continue;
+                }
+                let gsi = GsiInterrupt {
+                    gsi: ext.gsi.get(),
+                    edge: ext.flags & (1 << 1) != 0,
+                    active_low: ext.flags & (1 << 2) != 0,
+                };
+                if result.gsi.is_none() {
+                    result.gsi = Some(gsi);
+                }
+            }
             _ => {}
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_extended_interrupt_descriptor() {
+        // Large resource 0x89 (len=6): flags=0x05 (consumer, level, active-low), count=1, gsi=0x64;
+        // followed by EndTag (0x79, 0x00).
+        let crs = [
+            0x89, 0x06, 0x00, // tag + length
+            0x05, // consumer | level | active-low
+            0x01, // count = 1
+            0x64, 0x00, 0x00, 0x00, // GSI 100
+            0x79, 0x00, // EndTag
+        ];
+        let parsed = parse(&crs).unwrap();
+        assert!(parsed.interrupt.is_none());
+        assert_eq!(
+            parsed.gsi,
+            Some(GsiInterrupt {
+                gsi: 100,
+                active_low: true,
+                edge: false,
+            })
+        );
+    }
+
+    #[test]
+    fn ignores_producer_and_zero_count_extended_interrupts() {
+        // Producer (bit 0 = 0), count = 1, gsi = 100.
+        let producer = [0x89, 0x06, 0x00, 0x04, 0x01, 0x64, 0x00, 0x00, 0x00, 0x79, 0x00];
+        assert!(parse(&producer).unwrap().gsi.is_none());
+
+        // Consumer, count = 0.
+        let zero_count = [0x89, 0x06, 0x00, 0x05, 0x00, 0x64, 0x00, 0x00, 0x00, 0x79, 0x00];
+        assert!(parse(&zero_count).unwrap().gsi.is_none());
+    }
+
+    #[test]
+    fn rejects_truncated_extended_interrupt() {
+        let short = [0x89, 0x03, 0x00, 0x05, 0x01, 0x64, 0x79, 0x00];
+        assert!(parse(&short).is_err());
+    }
 }
