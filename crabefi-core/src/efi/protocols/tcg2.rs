@@ -220,9 +220,8 @@ fn start_hardware_log(
         return Err(TcgError::UnsupportedAlgorithm);
     }
 
-    // Continue a previous firmware log only when its SpecID algorithm set
-    // exactly matches the TPM's active banks. Otherwise no event log can replay
-    // every active PCR consistently, so hardware-backed measured boot is rejected.
+    // Continue a previous firmware log when its SpecID algorithms are a
+    // non-empty subset of the TPM's active banks (coreboot logs a single bank).
     let (alg_count, algorithms, existing_log) =
         hardware_log_selection(existing_log, active_algorithms)?;
     start_log(buffer, existing_log, &algorithms[..alg_count], Some(tpm))
@@ -369,17 +368,24 @@ fn hardware_log_selection<'a>(
     let selected = supported_algorithm_array(&existing_algorithms);
     let active = &tpm_supported.1[..tpm_supported.0];
     let selected_slice = &selected.1[..selected.0];
-    if selected.0 != tpm_supported.0
+    if selected.0 == 0
         || !selected_slice
             .iter()
             .all(|algorithm| active.contains(algorithm))
     {
         log::error!(
-            "Existing TCG2 log algorithms {:?} do not match active TPM banks {:?}",
+            "Existing TCG2 log algorithms {:?} are not a subset of active TPM banks {:?}",
             existing_algorithms,
             tpm_algorithms
         );
         return Err(TcgError::UnsupportedAlgorithm);
+    }
+    if selected.0 < tpm_supported.0 {
+        log::warn!(
+            "Existing TCG2 log algorithms {:?} are a subset of active TPM banks {:?}; continuing with existing log banks",
+            existing_algorithms,
+            tpm_algorithms
+        );
     }
 
     Ok((selected.0, selected.1, Some(existing)))

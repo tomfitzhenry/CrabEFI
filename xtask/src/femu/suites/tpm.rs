@@ -10,9 +10,9 @@ use femu_pc::acpi::aml;
 use femu_pc::coreboot::{CbmemEntry, CorebootConfig};
 use femu_pc::test_board::TestBoard;
 use femu_pc::tpm::{
-    CrbMode, GscI2cConfig, GscI2cTpm, TPM_RC_TESTING, TPM2_CC_PCR_EXTEND, Tpm2Config, Tpm2Crb,
-    Tpm2CrbConfig, Tpm2Engine, Tpm2Tis, Tpm2TisConfig, build_prepopulated_tpm2_log,
-    parse_tpm2_log_area, replay_tcg2_event_log, sha256,
+    CrbMode, GscI2cConfig, GscI2cTpm, TPM_ALG_SHA1, TPM_ALG_SHA256, TPM_RC_TESTING,
+    TPM2_CC_PCR_EXTEND, Tpm2Config, Tpm2Crb, Tpm2CrbConfig, Tpm2Engine, Tpm2Tis, Tpm2TisConfig,
+    build_prepopulated_tpm2_log, parse_tpm2_log_area, replay_tcg2_event_log, sha256,
 };
 
 use crate::femu::acpi::{AcpiTables, Tpm2Config as AcpiTpm2Config};
@@ -252,9 +252,10 @@ fn build_tis_strict_quirks(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )
 }
 
-fn build_tis_prepopulated_log(clock: Clock, _esp: &[u8]) -> BuiltProfile {
+fn build_tis_prepopulated_log(clock: Clock, active_banks: Vec<u16>) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let engine = Rc::new(RefCell::new(Tpm2Engine::new(Tpm2Config {
+        active_banks,
         already_started: true,
         ..Tpm2Config::default()
     })));
@@ -700,7 +701,21 @@ const PROFILES: &[Profile] = &[
             "ACPI TPM2 log area moved to",
         ]),
         needs_esp: false,
-        build: build_tis_prepopulated_log,
+        build: |clock, _| build_tis_prepopulated_log(clock, vec![TPM_ALG_SHA256]),
+    },
+    // coreboot logs a single bank even on multi-bank TPMs.
+    Profile {
+        name: "tis-coreboot-subset-banks",
+        milestone: Milestone::BootMenu,
+        expect: Expect::markers(&[
+            "are a subset of active TPM banks",
+            "TCG2 state initialized with TIS hardware TPM",
+            "ACPI TPM2 log area moved to",
+        ]),
+        needs_esp: false,
+        build: |clock, _| {
+            build_tis_prepopulated_log(clock, vec![TPM_ALG_SHA1, TPM_ALG_SHA256, 0x000c, 0x000d])
+        },
     },
     Profile {
         name: "tis-retry-and-faults",
